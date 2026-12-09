@@ -152,7 +152,7 @@ test("packaged prompts load independently of the working directory", async () =>
     assert.match(readPrompt("verify.md"), /every affected `file:line`/);
     assert.match(readPrompt("verify.md"), /never a finding/i);
     assert.match(readPrompt("verify.md"), /NOT_APPLICABLE/);
-    assert.match(readPrompt("verify.md"), /survived two fix attempts/);
+    assert.match(readPrompt("verify.md"), /Only `CRITICAL` and `HIGH` findings block the merge/);
     assert.match(readPrompt("verify.md"), /findings a maintainer waived on record/);
     assert.match(readPrompt("reply.md"), /@review waive <reason>/);
     assert.match(readPrompt("threads.md"), /\{\{repository\}\}/);
@@ -447,6 +447,7 @@ test("status updates only the current GitHub App comment", async () => {
     },
   ];
   const compares: AnyRecord[] = [];
+  const closed: AnyRecord[] = [];
   const github = {
     rest: {
       issues: {
@@ -455,7 +456,11 @@ test("status updates only the current GitHub App comment", async () => {
         createComment: async () =>
           assert.fail("should update the existing app comment"),
       },
-      pulls: { listReviews, get: async () => ({ data: { ...pullRequest(), body: "Live description" } }) },
+      pulls: {
+        listReviews,
+        get: async () => ({ data: { ...pullRequest(), body: "Live description" } }),
+        createReplyForReviewComment: async (payload: AnyRecord) => closed.push(payload),
+      },
       repos: {
         compareCommits: async (payload: AnyRecord) => {
           compares.push(payload);
@@ -484,6 +489,10 @@ test("status updates only the current GitHub App comment", async () => {
           },
         };
       }
+      if (query.includes("resolveReviewThread")) {
+        closed.push(variables);
+        return {};
+      }
       return {
       repository: {
         pullRequest: {
@@ -498,7 +507,7 @@ test("status updates only the current GitHub App comment", async () => {
                     {
                       author: { login: "m6d-review" },
                       pullRequestReview: { id: "review-2" },
-                      body: "🟡 MEDIUM **Origin lookup is narrower than settlement**\n\nfinding",
+                      body: "🟠 HIGH **Origin lookup is narrower than settlement**\n\nfinding",
                     },
                   ],
                   pageInfo: { hasNextPage: true, endCursor: "page-2" },
@@ -539,9 +548,11 @@ test("status updates only the current GitHub App comment", async () => {
                 comments: {
                   nodes: [
                     {
+                      databaseId: 7,
                       author: { login: "m6d-review" },
                       pullRequestReview: { id: "review-0" },
-                      body: "🔵 LOW **Unused import**\n\nnever touched by the author",
+                      // Early versions posted the label with no title.
+                      body: "🔵 LOW\n\nUnused import, raised when LOW still blocked",
                     },
                   ],
                 },
@@ -568,7 +579,7 @@ test("status updates only the current GitHub App comment", async () => {
               },
               {
                 // Same title, waived earlier, but the author has since changed
-                // the code: the waiver has lapsed and this is not a fix attempt.
+                // the code: the waiver has lapsed.
                 id: "lapsed-waiver-thread",
                 isResolved: true,
                 isOutdated: true,
@@ -620,7 +631,7 @@ test("status updates only the current GitHub App comment", async () => {
 
     // Standard: one finder covering every dimension.
     await withEnvironment({ ...env, M6D_REVIEW_LEVEL: "standard" }, () =>
-      review.prepare({ github, context }),
+      review.prepare({ github, context, core: createCore() }),
     );
     assert.deepEqual(finderFiles(), ["review.md"]);
     const standardPrompt = read("finders/review.md");
@@ -629,7 +640,7 @@ test("status updates only the current GitHub App comment", async () => {
 
     // Thorough: one finder per dimension.
     await withEnvironment({ ...env, M6D_REVIEW_LEVEL: "thorough" }, () =>
-      review.prepare({ github, context }),
+      review.prepare({ github, context, core: createCore() }),
     );
     assert.match(read("pr-context.md"), /reply on page two/);
     // The live PR, not the payload a re-run replays.
@@ -653,13 +664,22 @@ test("status updates only the current GitHub App comment", async () => {
     const schema = JSON.parse(read("review-schema.json"));
     assert.ok(schema.required.includes("dropped"));
     assert.ok(JSON.parse(read("candidates-schema.json")).properties.candidates);
-    // Open bot threads are baked into the schema so the model must decide each one.
-    assert.deepEqual(JSON.parse(read("open-threads.json")), ["open-bot-thread", "ignored-bot-thread"]);
-    assert.equal(schema.properties.threads.minItems, 2);
-    assert.deepEqual(schema.properties.threads.items.properties.thread_id.enum, [
-      "open-bot-thread",
-      "ignored-bot-thread",
+    // Open bot threads are baked into the schema so the model must decide each
+    // one. The open LOW thread is not among them: prepare closed it with a reply.
+    assert.deepEqual(JSON.parse(read("open-threads.json")), ["open-bot-thread"]);
+    assert.equal(schema.properties.threads.minItems, 1);
+    assert.deepEqual(schema.properties.threads.items.properties.thread_id.enum, ["open-bot-thread"]);
+    assert.deepEqual(closed.slice(0, 2), [
+      {
+        owner: "acme",
+        repo: "project",
+        pull_number: 42,
+        comment_id: 7,
+        body: "MEDIUM and LOW findings no longer block a merge, so this thread is closed. Fix it if it matters.",
+      },
+      { threadId: "ignored-bot-thread" },
     ]);
+    assert.match(read("pr-context.md"), /### Thread 4: resolved, current\nThread ID: ignored-bot-thread/);
 
     // Re-review: precedent comes only from bot reviews and only from genuine
     // rejections; a candidate merged into a confirmed finding is not precedent,
@@ -673,18 +693,12 @@ test("status updates only the current GitHub App comment", async () => {
         reason: "Waived by @owner: client accepted the risk",
       },
     ]);
-    // Rounds are distinct reviews whose commented code the author then changed
-    // (GitHub marks those threads outdated): two threads from review-1 count
-    // once, and a thread the author never touched counts as no attempt. Open
-    // threads are what a concession later resolves.
-    assert.deepEqual(JSON.parse(read("raised.json")), {
-      "Origin lookup is narrower than settlement": {
-        rounds: ["review-2", "review-1"],
-        open: ["open-bot-thread"],
-      },
-      "Unused import": { rounds: [], open: ["ignored-bot-thread"] },
-    });
-    assert.match(securityPrompt, /Origin lookup is narrower than settlement \(2\)/);
+    // Every title an earlier round posted inline is listed once, so a finding
+    // raised again keeps its title. Waived titles are listed apart.
+    assert.match(
+      securityPrompt,
+      /already posted inline in earlier rounds:\n  - Origin lookup is narrower than settlement\n- Findings a maintainer waived/,
+    );
     assert.match(
       verifyPrompt,
       /waived on record; do not raise these again:\n  - Assistant mutations lack an approval boundary \(Waived by @owner: client accepted the risk\)\n/,
@@ -702,10 +716,17 @@ test("status updates only the current GitHub App comment", async () => {
     assert.match(verifyPrompt, /Previously reviewed head: prev-sha/);
     assert.match(verifyPrompt, /Changed since the last review: git diff prev-sha\.\.\.head-sha/);
     assert.match(securityPrompt, /Files changed since the last review: \["src\/changed\.ts"\]/);
+
+    // Reviewing the same head again is a re-review with nothing changed, not a
+    // first review, and needs no compare.
+    priorReviews[1].commit_id = "head-sha";
+    await withEnvironment(env, () => review.prepare({ github, context, core: createCore() }));
+    assert.deepEqual(JSON.parse(read("incremental.json")), { previous_head: "head-sha", files: [] });
+    assert.equal(compares.length, 2);
   });
 
   // One status update per prepare call, always to the app's own comment.
-  assert.deepEqual(updates.map((update) => update.comment_id), [2, 2]);
+  assert.deepEqual(updates.map((update) => update.comment_id), [2, 2, 2]);
 });
 
 test("review verdict fails closed and resolves only current PR threads", async () => {
@@ -801,20 +822,9 @@ test("review verdict fails closed and resolves only current PR threads", async (
       path.join(directory, ".codex/open-threads.json"),
       JSON.stringify(["current-thread", "stale-thread"]),
     );
-    // Both open threads raised "Slow path" in two rounds the author acted on. The verifier
-    // below re-raises it as MEDIUM: current-thread is FIXED so it closes as
-    // fixed, stale-thread is OPEN so the concession closes it with the invariant.
-    fs.writeFileSync(
-      path.join(directory, ".codex/raised.json"),
-      JSON.stringify({
-        "Slow path": { rounds: ["r1", "r2"], open: ["current-thread", "stale-thread"] },
-      }),
-    );
     fs.writeFileSync(
       path.join(directory, ".codex/review.json"),
       JSON.stringify({
-        event: "REQUEST_CHANGES",
-        merge_decision: "MERGE",
         quality_score: 7,
         review_completed: true,
         failure_reason: null,
@@ -823,9 +833,9 @@ test("review verdict fails closed and resolves only current PR threads", async (
           // In the diff: goes into the batched review.
           { path: "src/a.ts", line: 2, side: "RIGHT", start_line: null, start_side: null, severity: "HIGH", body: "Bug." },
           // Not in the diff: posted separately as a file-level comment.
-          { path: "src/other.ts", line: 9, side: "RIGHT", start_line: null, start_side: null, severity: "MEDIUM", body: "Also." },
-          // Third round of the same MEDIUM: conceded, never posted.
-          { title: "Slow path", path: "src/a.ts", line: 2, side: "RIGHT", start_line: null, start_side: null, severity: "MEDIUM", body: "Cache the lookup." },
+          { path: "src/other.ts", line: 9, side: "RIGHT", start_line: null, start_side: null, severity: "CRITICAL", body: "Also." },
+          // MEDIUM never blocks: listed as a note in the body, never posted inline.
+          { title: "Slow path", path: "src/a.ts", line: 2, side: "RIGHT", start_line: null, start_side: null, severity: "MEDIUM", body: "🟡 MEDIUM Cache the lookup." },
         ],
         dropped: [],
         threads: [
@@ -851,13 +861,11 @@ test("review verdict fails closed and resolves only current PR threads", async (
     fs.writeFileSync(
       path.join(directory, ".codex/review.json"),
       JSON.stringify({
-        event: "APPROVE",
-        merge_decision: "MERGE",
         quality_score: 9,
         review_completed: true,
         failure_reason: null,
         body: "Approved",
-        // INFO never posts inline, so this still approves.
+        // INFO is neither posted nor listed.
         comments: [
           {
             path: "src/index.ts",
@@ -888,6 +896,35 @@ test("review verdict fails closed and resolves only current PR threads", async (
       },
       () => review.submit({ github, context, core }),
     );
+
+    // Only notes left and every thread fixed: approved, with the notes listed
+    // on a first review and left out of a re-review.
+    const notesOnly = {
+      quality_score: 8,
+      review_completed: true,
+      failure_reason: null,
+      body: "Notes only",
+      comments: [
+        { title: "Slow path", path: "src/a.ts", line: 2, side: "RIGHT", start_line: null, start_side: null, severity: "LOW", body: "Cache the lookup." },
+      ],
+      dropped: [],
+      threads: [
+        { thread_id: "current-thread", status: "FIXED", reply: null },
+        { thread_id: "stale-thread", status: "FIXED", reply: null },
+      ],
+    };
+    fs.writeFileSync(path.join(directory, ".codex/review.json"), JSON.stringify(notesOnly));
+    const submit = () =>
+      withEnvironment(
+        { M6D_APP_SLUG: "m6d-review", M6D_HEAD_SHA: "head-sha", M6D_PR_NUMBER: "42" },
+        () => review.submit({ github, context, core }),
+      );
+    await submit();
+    fs.writeFileSync(
+      path.join(directory, ".codex/incremental.json"),
+      JSON.stringify({ previous_head: "prev-sha", files: [] }),
+    );
+    await submit();
   });
 
   assert.equal(reviews[0].event, "REQUEST_CHANGES");
@@ -904,33 +941,44 @@ test("review verdict fails closed and resolves only current PR threads", async (
   assert.equal(fileComments[0].subject_type, "file");
   assert.equal(fileComments[0].commit_id, "head-sha");
   assert.equal(fileComments[0].pull_number, 42);
-  // The conceded finding is dropped, not posted, and its OPEN thread closes
-  // with the invariant as the reply; the FIXED one closes as fixed. Decoy IDs
-  // are ignored because they are not on the checklist.
-  assert.match(reviews[0].body, /\*\*Slow path\*\*: Conceded to the author after 2 fix attempts\. Cache the lookup\./);
-  assert.deepEqual(resolved.slice(0, 2), ["stale-thread", "current-thread"]);
-  assert.equal(replies.length, 1);
-  assert.equal(replies[0].comment_id, 3);
-  assert.match(replies[0].body, /Raised in 2 earlier rounds.*Invariant: Cache the lookup\./);
-  assert.equal(blockedResolvedThreads, "2");
+  assert.match(
+    reviews[0].body,
+    /^Review body\n\n## Non-blocking notes \(1\)\n\nMEDIUM and LOW findings\. They do not block the merge\.\n\n\*\*🟡 MEDIUM Slow path\*\* `src\/a\.ts:2`\n\nCache the lookup\.\n\nOpen review threads/,
+  );
+  // The FIXED thread closes and the OPEN one stays. Decoy IDs are ignored
+  // because they are not on the checklist.
+  assert.deepEqual(resolved.slice(0, 1), ["current-thread"]);
+  assert.equal(replies.length, 0);
+  assert.equal(blockedResolvedThreads, "1");
   assert.equal(blockedFailedThreads, "0");
 
-  // Second run: the blank NOT_APPLICABLE is treated as OPEN, so the model's
-  // APPROVE is downgraded and the thread stays untouched.
+  // Second run: nothing is posted, but the blank NOT_APPLICABLE is treated as
+  // OPEN, so the review still requests changes and the thread stays untouched.
   assert.match(core.warnings.join("\n"), /stale-thread: NOT_APPLICABLE without a reply/);
   assert.equal(reviews[1].event, "REQUEST_CHANGES");
-  assert.equal(core.outputs.merge_decision, "DO_NOT_MERGE");
   assert.deepEqual(reviews[1].comments, []);
   assert.match(reviews[1].body, /Open review threads still to address: 1\n- stale-thread/);
+  assert.doesNotMatch(reviews[1].body, /Non-blocking notes/);
   // A "Waived by" reason written by the verifier is just a dropped item; only
   // a recorded waiver reaches "Accepted risks".
   assert.doesNotMatch(reviews[1].body, /Accepted risks/);
   assert.match(reviews[1].body, /Considered and dropped \(2\)/);
   assert.match(reviews[1].body, /\*\*Unused import\*\*: Import is used in tests\./);
   assert.match(reviews[1].body, /\*\*Live tools\*\*: Waived by @owner: written by the verifier\./);
+
+  assert.deepEqual(reviews.slice(2).map((posted) => posted.event), ["APPROVE", "APPROVE"]);
+  assert.match(reviews[2].body, /## Non-blocking notes \(1\)\n\n[^\n]+\n\n\*\*🔵 LOW Slow path\*\*/);
+  assert.equal(reviews[3].body, "Notes only");
+  assert.equal(core.outputs.merge_decision, "MERGE");
   assert.equal(core.outputs.inline_count, "0");
-  assert.deepEqual(resolved, ["stale-thread", "current-thread", "current-thread"]);
-  assert.equal(core.outputs.resolved_thread_count, "1");
+  assert.deepEqual(resolved, [
+    "current-thread",
+    "current-thread",
+    "current-thread",
+    "stale-thread",
+    "current-thread",
+    "stale-thread",
+  ]);
 });
 
 test("inline comments snap to the diff instead of being rejected", () => {
@@ -1047,8 +1095,6 @@ test("thread check retries only skipped threads and merges the retry", async () 
     },
   } as unknown as GitHub;
   const approve = {
-    event: "APPROVE",
-    merge_decision: "MERGE",
     quality_score: 9,
     review_completed: true,
     failure_reason: null,
@@ -1432,8 +1478,6 @@ test("submit refuses to post when the PR head moved during the review", async ()
     fs.writeFileSync(
       path.join(directory, ".codex/review.json"),
       JSON.stringify({
-        event: "APPROVE",
-        merge_decision: "MERGE",
         quality_score: 9,
         review_completed: true,
         failure_reason: null,
@@ -1488,7 +1532,7 @@ test("prepare starts from a clean .codex directory", async () => {
         M6D_HEAD_SHA: "head-sha",
         M6D_PR_TITLE: "Test pull request",
       },
-      () => review.prepare({ github, context }),
+      () => review.prepare({ github, context, core: createCore() }),
     );
     // Standard level: the planted evil.md is gone and only the real finder remains.
     assert.deepEqual(fs.readdirSync(path.join(directory, ".codex/finders")), ["review.md"]);
@@ -1594,7 +1638,7 @@ test("review rules reach the rules finder and the verifier only", async () => {
           M6D_PR_TITLE: "Test pull request",
           M6D_REVIEW_LEVEL: level,
         },
-        () => review.prepare({ github, context }),
+        () => review.prepare({ github, context, core: createCore() }),
       );
     const block = /\n\n### `api\/REVIEW\.md` \(applies to files under `api\/`\)\n\n> Every handler validates input\.\n$/;
 
@@ -1618,7 +1662,7 @@ test("review rules reach the rules finder and the verifier only", async () => {
   });
 });
 
-test("re-reviews defer findings on unchanged code and on dropped precedent", () => {
+test("re-reviews defer findings that match dropped precedent on unchanged code", () => {
   const core = createCore();
   const dropped: Array<{ title: string; reason: string }> = [
     { title: "From the verifier", reason: "already there" },
@@ -1630,7 +1674,7 @@ test("re-reviews defer findings on unchanged code and on dropped precedent", () 
     side: "RIGHT",
     start_line: null,
     start_side: null,
-    severity: "MEDIUM",
+    severity: "HIGH",
     body: "Body.",
     ...overrides,
   });
@@ -1644,77 +1688,48 @@ test("re-reviews defer findings on unchanged code and on dropped precedent", () 
     { title: "Assistant mutations lack an approval boundary", reason: "Waived by @owner: accepted." },
   ];
   dropped.push({ title: "Assistant mutations lack an approval boundary", reason: "verifier saw the waiver" });
-  const raised = {
-    "Origin lookup is narrower than settlement": { rounds: ["r1", "r2"], open: ["t2"] },
-    // Resembles the title above but is a different finding; exact titles only.
-    "Origin lookup is narrower than the answer lookup": { rounds: ["r3"], open: [] },
-  };
+  const stale = comment({ title: "Derive process names from the parsed process map", path: "src/b.ts", line: 42 });
 
-  const { comments: kept, conceded, waived } = review.scopeComments(
+  const { comments: kept, waived } = review.scopeComments(
     [
-      comment({ title: "Fresh medium", line: 6 }),
-      comment({ title: "Origin lookup is narrower than settlement", line: 6, body: "Page backward until the origin is found." }),
-      comment({ title: "Origin lookup is narrower than settlement", line: 6, severity: "HIGH" }),
-      comment({ title: "Origin lookup is narrower than the answer lookup", line: 6 }),
-      comment({ title: "Stale medium", path: "src/b.ts", line: 40 }),
-      comment({ title: "Stale high survives", path: "src/b.ts", line: 41, severity: "HIGH" }),
-      comment({ title: "Derive process names from the parsed process map", path: "src/b.ts", line: 42, severity: "HIGH" }),
-      comment({ title: "Derive process names from the parsed process map", line: 5, severity: "LOW" }),
-      comment({ title: "Assistant mutations lack an approval boundary", line: 6, severity: "HIGH" }),
+      comment({ title: "Stale high survives", path: "src/b.ts", line: 41 }),
+      stale,
+      comment({ title: "Derive process names from the parsed process map", line: 5, severity: "CRITICAL" }),
+      comment({ title: "Assistant mutations lack an approval boundary", line: 6 }),
       // Resembles the waived title; a waiver never matches loosely.
-      comment({ title: "Assistant mutations lack rate limiting", line: 6, severity: "HIGH" }),
+      comment({ title: "Assistant mutations lack rate limiting", line: 6 }),
     ] as any,
     incremental,
     precedent,
-    raised,
     dropped,
     core,
   );
 
-  // A MEDIUM raised under the same title in two earlier rounds is conceded even
-  // on fresh code, and its open thread closes with the invariant. The same
-  // title at HIGH still blocks, and a similar title raised once is untouched.
+  // The precedent match on fresh code (line 5) is kept: the code changed, so the
+  // earlier reason may no longer hold. The one on stale code is deferred.
   assert.deepEqual(
     kept.map((entry) => `${entry.severity} ${entry.title}`),
     [
-      "MEDIUM Fresh medium",
-      "HIGH Origin lookup is narrower than settlement",
-      "MEDIUM Origin lookup is narrower than the answer lookup",
       "HIGH Stale high survives",
-      "LOW Derive process names from the parsed process map",
+      "CRITICAL Derive process names from the parsed process map",
       "HIGH Assistant mutations lack rate limiting",
     ],
   );
   assert.deepEqual(
-    conceded.map(({ id, reply }) => ({ id, invariant: reply?.includes("Page backward until the origin is found.") })),
-    [{ id: "t2", invariant: true }],
-  );
-  // The precedent match on fresh code (line 5) is kept: the code changed, so the
-  // earlier reason may no longer hold. The one on stale code is deferred even
-  // though it is HIGH, because precedent outranks severity.
-  assert.deepEqual(
     dropped.map((entry) => entry.title),
-    [
-      "From the verifier",
-      "Origin lookup is narrower than settlement",
-      "Stale medium",
-      "Derive process names from the parsed process map",
-    ],
+    ["From the verifier", "Derive process names from the parsed process map"],
   );
-  assert.match(dropped[1].reason, /^Conceded to the author after 2 fix attempts\. Page backward/);
-  assert.match(dropped[2].reason, /Outside the changes since the last review \(prevsha\)/);
-  assert.match(dropped[3].reason, /Matches an earlier dropped item/);
-  // The waived title leaves the dropped list and the confirmed HIGH on fresh
+  assert.match(dropped[1].reason, /Matches an earlier dropped item .* has not changed since prevsha\./);
+  // The waived title leaves the dropped list and the confirmed finding on fresh
   // code is kept out too; the body lists the waiver itself, once.
   assert.deepEqual(waived, [
     { title: "Assistant mutations lack an approval boundary", reason: "Waived by @owner: accepted." },
   ]);
   // A waiver holds without an incremental scope as well.
   const full = review.scopeComments(
-    [comment({ title: "Assistant mutations lack an approval boundary", severity: "HIGH" })] as any,
+    [comment({ title: "Assistant mutations lack an approval boundary" })] as any,
     undefined,
     precedent,
-    {},
     [],
     core,
   );
@@ -1722,15 +1737,7 @@ test("re-reviews defer findings on unchanged code and on dropped precedent", () 
   assert.equal(full.waived.length, 1);
 
   // First review: nothing is deferred.
-  const first = review.scopeComments(
-    [comment({ title: "Anything", path: "src/z.ts", line: 999, severity: "LOW" })] as any,
-    undefined,
-    precedent,
-    {},
-    [],
-    core,
-  );
-  assert.equal(first.comments.length, 1);
+  assert.equal(review.scopeComments([stale] as any, undefined, precedent, [], core).comments.length, 1);
 
   // Rewordings seen across real rounds must match; unrelated titles must not.
   assert.ok(
