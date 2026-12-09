@@ -65,18 +65,18 @@ const INCREMENTAL_FILE = ".codex/incremental.json";
 // changes; while it holds, the exact title is kept out of the review in every
 // scope and listed under "Accepted risks" with the maintainer's reason.
 const PRECEDENT_FILE = ".codex/precedent.json";
-// Every inline comment earlier rounds posted, keyed by its title: the reviews
-// (rounds) that raised it and the author then changed the code under, and the
-// threads still open on it. A MEDIUM or LOW finding that survived RAISED_LIMIT
-// such fix attempts is conceded: it moves to the dropped list with the
-// invariant and its open threads are resolved with that invariant as the
-// reply. A round the author ignored does not count, so an unaddressed finding
-// keeps blocking. Titles are matched exactly so a neighbouring finding cannot
-// be capped by resemblance.
-const RAISED_FILE = ".codex/raised.json";
-const RAISED_LIMIT = 2;
+// How earlier reviews marked a MEDIUM or LOW finding they stopped raising
+// after two fix attempts. Such an entry in an old review body is not precedent.
 const CONCEDED = "Conceded to the author";
 const LABEL = /^(?:🔴|🟠|🟡|🔵|🟢) (?:CRITICAL|HIGH|MEDIUM|LOW|INFO)\s*/;
+// Only HIGH and CRITICAL findings open a thread and block the merge. MEDIUM
+// and LOW are listed under this heading in the body of a first review, and a
+// re-review leaves them out.
+const NOTES_HEADING = "## Non-blocking notes";
+const blocking = (severity) => severity === "HIGH" || severity === "CRITICAL";
+// A thread opened on a MEDIUM or LOW finding, from when those still blocked.
+const NOTE_THREAD = /(?:^|\n)(?:🟡 MEDIUM|🔵 LOW)\s/;
+const NOTE_THREAD_REPLY = "MEDIUM and LOW findings no longer block a merge, so this thread is closed. Fix it if it matters.";
 // The REVIEW.md rules covering the PR's changed files, written by prepare so
 // the thread retry gets the same rules and submit can list what was applied.
 const RULES_FILE = ".codex/rules.json";
@@ -84,7 +84,7 @@ const RULES_FILE = ".codex/rules.json";
 function readState(file, fallback) {
     return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : fallback;
 }
-// One spelling of a title for the comment header and the raised lookup.
+// One spelling of a title for the comment header and the waiver lookup.
 function findingTitle(value) {
     return (0, helpers_js_1.truncate)(value, 200).replace(/\*\*/g, "").replace(/\s+/g, " ").trim();
 }
@@ -202,8 +202,6 @@ function reviewSchema(threadIds) {
         type: "object",
         additionalProperties: false,
         required: [
-            "event",
-            "merge_decision",
             "quality_score",
             "review_completed",
             "failure_reason",
@@ -213,8 +211,6 @@ function reviewSchema(threadIds) {
             "threads",
         ],
         properties: {
-            event: { type: "string", enum: ["APPROVE", "REQUEST_CHANGES"] },
-            merge_decision: { type: "string", enum: ["MERGE", "DO_NOT_MERGE"] },
             quality_score: { type: "integer", minimum: 1, maximum: 10 },
             review_completed: { type: "boolean" },
             failure_reason: { type: ["string", "null"] },
@@ -355,7 +351,7 @@ async function upsertStatus(github, owner, repo, pullNumber, body) {
         body,
     });
 }
-async function prepare({ github, context, }) {
+async function prepare({ github, context, core, }) {
     const { owner, repo } = context.repo;
     // The live PR, as in `resolve`, so a re-run's prompt carries the current
     // title, description, and author.
@@ -388,6 +384,17 @@ async function prepare({ github, context, }) {
         }),
         listThreads(github, owner, repo, pullNumber),
     ]);
+    const appLogin = (0, helpers_js_1.normalizeBotLogin)(process.env.M6D_APP_SLUG);
+    // Threads from when MEDIUM and LOW findings still blocked close here, so a
+    // pull request already in review is not held by them.
+    const noteThreads = threads.filter((thread) => !thread.isResolved &&
+        (0, helpers_js_1.normalizeBotLogin)(thread.comments.nodes[0]?.author?.login) === appLogin &&
+        NOTE_THREAD.test(thread.comments.nodes[0]?.body ?? ""));
+    const closed = await resolveThreads(github, core, owner, repo, pullNumber, noteThreads.map((thread) => ({ id: thread.id, reply: NOTE_THREAD_REPLY })));
+    // After a failed close they stay on the verifier's checklist instead.
+    if (closed.failed === 0)
+        for (const thread of noteThreads)
+            thread.isResolved = true;
     const contextLines = [
         "# Pull Request Context",
         "",
@@ -443,7 +450,6 @@ async function prepare({ github, context, }) {
         contextLines.push(`### ${comment.user.login} at ${comment.created_at}`, "", (0, helpers_js_1.quote)(comment.body), "");
     }
     const repository = `${owner}/${repo}`;
-    const appLogin = (0, helpers_js_1.normalizeBotLogin)(process.env.M6D_APP_SLUG);
     const botReviews = reviews.filter((review) => (0, helpers_js_1.normalizeBotLogin)(review.user?.login) === appLogin);
     // Only genuine rejections are precedent. A candidate the verifier merged
     // into a confirmed finding was a duplicate of something real, and blocking
@@ -457,7 +463,8 @@ async function prepare({ github, context, }) {
         .filter((match) => !match[2].startsWith(CONCEDED))
         .filter((match) => !match[2].startsWith(helpers_js_1.WAIVED))
         .map((match) => ({ title: match[1], reason: match[2] })));
-    const raised = {};
+    // Titles earlier rounds posted inline, so a re-raised finding keeps its title.
+    const raised = new Set();
     for (const thread of threads) {
         const first = thread.comments.nodes[0];
         if ((0, helpers_js_1.normalizeBotLogin)(first?.author?.login) !== appLogin)
@@ -469,7 +476,7 @@ async function prepare({ github, context, }) {
             comment.body?.includes(helpers_js_1.WAIVED_MARKER));
         if (waiver) {
             // Outdated means the author changed the commented code after the
-            // waiver, which ends it. A waived thread is not a fix attempt either.
+            // waiver, which ends it.
             const recorded = precedent.some((entry) => entry.title === title && entry.reason.startsWith(helpers_js_1.WAIVED));
             if (!thread.isOutdated && !recorded) {
                 precedent.push({
@@ -479,14 +486,7 @@ async function prepare({ github, context, }) {
             }
             continue;
         }
-        const entry = (raised[title] ??= { rounds: [], open: [] });
-        const round = first?.pullRequestReview?.id ?? thread.id;
-        // GitHub marks a thread outdated once the lines it sits on change, which
-        // is the signal that the author attempted a fix after that round.
-        if (thread.isOutdated && !entry.rounds.includes(round))
-            entry.rounds.push(round);
-        if (!thread.isResolved)
-            entry.open.push(thread.id);
+        raised.add(title);
     }
     // Reply mode posts its thread answers as COMMENTED reviews pinned to the
     // current head. Only a verdict review marks a commit as actually reviewed,
@@ -512,10 +512,10 @@ async function prepare({ github, context, }) {
                 `- Files changed since the last review: ${JSON.stringify(incremental.files.map((file) => file.filename))}`,
             ]
             : ["- This is the first review of this pull request."]),
-        ...(Object.keys(raised).length
+        ...(raised.size
             ? [
-                "- Findings already posted inline in earlier rounds, with the number of fix attempts since:",
-                ...Object.entries(raised).map(([title, { rounds }]) => `  - ${title} (${rounds.length})`),
+                "- Findings already posted inline in earlier rounds:",
+                ...[...raised].map((title) => `  - ${title}`),
             ]
             : []),
         ...(precedent.some((entry) => entry.reason.startsWith(helpers_js_1.WAIVED))
@@ -544,7 +544,6 @@ async function prepare({ github, context, }) {
     fs.writeFileSync(".codex/pr-context.md", `${contextLines.join("\n")}\n`, "utf8");
     fs.writeFileSync(OPEN_THREADS_FILE, `${JSON.stringify(openThreadIds)}\n`, "utf8");
     fs.writeFileSync(PRECEDENT_FILE, `${JSON.stringify(precedent)}\n`, "utf8");
-    fs.writeFileSync(RAISED_FILE, `${JSON.stringify(raised)}\n`, "utf8");
     fs.writeFileSync(RULES_FILE, `${JSON.stringify(rules)}\n`, "utf8");
     if (incremental) {
         fs.writeFileSync(INCREMENTAL_FILE, `${JSON.stringify(incremental)}\n`, "utf8");
@@ -558,11 +557,14 @@ async function prepare({ github, context, }) {
     fs.writeFileSync(".codex/review-prompt.md", `${(0, helpers_js_1.readPrompt)("verify.md").replace("{{repository}}", repository)}\n${target}${rules.prompt}`, "utf8");
 }
 // On a re-review, the diff between the last bot-reviewed commit and the current
-// head. Returns undefined on a first review, after a force push, or when the
-// compare is too large to trust, so the caller falls back to the full diff.
+// head, which is empty when the same head is reviewed again. Returns undefined
+// on a first review, after a force push, or when the compare is too large to
+// trust, so the caller falls back to the full diff.
 async function incrementalScope(github, owner, repo, previousHead, head) {
-    if (!previousHead || !head || previousHead === head)
+    if (!previousHead || !head)
         return undefined;
+    if (previousHead === head)
+        return { previous_head: previousHead, files: [] };
     try {
         const { data } = await github.rest.repos.compareCommits({
             owner,
@@ -615,7 +617,7 @@ function normalizePath(value) {
         .replace(/^[ab]\//, "");
 }
 // Inline comments open with the severity label and the finding's title, so a
-// later round can recognise a finding it already raised (see RAISED_FILE).
+// later round can recognise a finding it already raised.
 function commentBody(comment) {
     const key = SEVERITY[comment.severity]
         ? comment.severity
@@ -803,17 +805,13 @@ function similarTitles(left, right) {
             shared += 1;
     return shared / Math.max(1, Math.min(a.size, b.size));
 }
-// Keep re-reviews converging. A MEDIUM or LOW finding raised under the same
-// title in RAISED_LIMIT earlier rounds the author then acted on is deferred and its open threads
-// are handed back as `conceded` so the caller resolves them with the finding's
-// body as the closing reply; a finding on code untouched since the last review
-// is deferred unless it is HIGH or CRITICAL; a finding matching an earlier
-// dropped title is deferred unless its code changed since. Deferred findings
-// are appended to `dropped` so they stay visible without blocking. A finding
-// under a waived title, whether the verifier confirmed or dropped it, is
-// returned as `waived` with the maintainer's reason instead; exact titles
-// only, since a waiver is a person signing off on one specific finding.
-function scopeComments(comments, incremental, precedent, raised, dropped, core) {
+// Decides which confirmed blocking findings are posted. A finding under a
+// waived title, whether the verifier confirmed or dropped it, is returned as
+// `waived` with the maintainer's reason instead; exact titles only, since a
+// waiver is a person signing off on one specific finding. On a re-review, a
+// finding on code untouched since the last review that matches an earlier
+// dropped title is appended to `dropped`, so it stays visible without blocking.
+function scopeComments(comments, incremental, precedent, dropped, core) {
     // Every active waiver is listed, whether or not the verifier raised it
     // again, so the review body always shows what stands accepted.
     const waived = precedent.filter((entry) => entry.reason.startsWith(helpers_js_1.WAIVED));
@@ -822,45 +820,32 @@ function scopeComments(comments, incremental, precedent, raised, dropped, core) 
         if (waiverFor(entry.title))
             dropped.splice(dropped.indexOf(entry), 1);
     }
-    const defer = (comment, reason) => {
-        core.info(`Deferred ${comment.severity} "${comment.title}" at ${comment.path}:${comment.line}: ${reason}`);
-        dropped.push({ title: comment.title, reason });
-        return false;
-    };
-    const blocking = (comment) => comment.severity === "HIGH" || comment.severity === "CRITICAL";
-    const conceded = [];
-    const capped = comments.filter((comment) => {
+    const kept = comments.filter((comment) => {
         const waiver = waiverFor(comment.title);
-        if (waiver) {
-            core.info(`Waived ${comment.severity} "${comment.title}" at ${comment.path}:${comment.line}: ${waiver.reason}`);
-            return false;
-        }
-        const earlier = raised[findingTitle(comment.title)];
-        if (blocking(comment) || !earlier || earlier.rounds.length < RAISED_LIMIT)
+        if (!waiver)
             return true;
-        const invariant = (0, helpers_js_1.truncate)(comment.body, 1500).replace(/\s+/g, " ");
-        const reply = `Raised in ${earlier.rounds.length} earlier rounds and still present after the fixes; closing so the review does not loop on it. The trade-off is the author's call. Invariant: ${invariant}`;
-        conceded.push(...earlier.open.map((id) => ({ id, reply })));
-        return defer(comment, `${CONCEDED} after ${earlier.rounds.length} fix attempts. ${invariant}`);
+        core.info(`Waived ${comment.severity} "${comment.title}" at ${comment.path}:${comment.line}: ${waiver.reason}`);
+        return false;
     });
-    const scope = (kept) => ({ comments: kept, conceded, waived });
     if (!incremental)
-        return scope(capped);
+        return { comments: kept, waived };
     const changed = parseDiffLines(incremental.files);
     const previous = incremental.previous_head.slice(0, 7);
-    return scope(capped.filter((comment) => {
-        const lines = changed.get(normalizePath(comment.path));
-        const fresh = Boolean(lines?.[comment.side === "LEFT" ? "LEFT" : "RIGHT"].has(Number(comment.line)));
-        if (fresh)
-            return true;
-        const match = precedent.find((entry) => similarTitles(entry.title, comment.title) >= 0.6);
-        const reason = match
-            ? `Matches an earlier dropped item ("${(0, helpers_js_1.truncate)(match.title, 120)}") and its code has not changed since ${previous}.`
-            : blocking(comment)
-                ? undefined
-                : `Outside the changes since the last review (${previous}); noted here rather than blocking this round.`;
-        return reason ? defer(comment, reason) : true;
-    }));
+    return {
+        waived,
+        comments: kept.filter((comment) => {
+            const lines = changed.get(normalizePath(comment.path));
+            if (lines?.[comment.side === "LEFT" ? "LEFT" : "RIGHT"].has(Number(comment.line)))
+                return true;
+            const match = precedent.find((entry) => similarTitles(entry.title, comment.title) >= 0.6);
+            if (!match)
+                return true;
+            const reason = `Matches an earlier dropped item ("${(0, helpers_js_1.truncate)(match.title, 120)}") and its code has not changed since ${previous}.`;
+            core.info(`Deferred ${comment.severity} "${comment.title}" at ${comment.path}:${comment.line}: ${reason}`);
+            dropped.push({ title: comment.title, reason });
+            return false;
+        }),
+    };
 }
 // Merge the verifier's decisions with the retry pass (if it ran), then mark
 // every open thread that still has no decision as OPEN. A NOT_APPLICABLE
@@ -907,16 +892,14 @@ async function submit({ github, context, core, }) {
         throw new Error(`PR head moved from ${reviewedSha.slice(0, 7)} to ${liveSha.slice(0, 7)} during the review; a newer run supersedes this one.`);
     }
     const dropped = Array.isArray(review.dropped) ? [...review.dropped] : [];
-    // INFO never blocks: it stays in the review body and is never posted inline.
-    const { comments, conceded, waived } = scopeComments((Array.isArray(review.comments) ? review.comments : []).filter((comment) => comment.severity !== "INFO"), readState(INCREMENTAL_FILE, undefined), readState(PRECEDENT_FILE, []), readState(RAISED_FILE, {}), dropped, core);
-    // A conceded finding's threads close with the invariant as the reply even
-    // when the verifier kept them OPEN, so the cap actually ends the loop. One
-    // the verifier already marked FIXED closes as fixed instead.
-    const decisions = threadDecisions(review, core);
-    const fixed = new Set(decisions.filter((entry) => entry.status === "FIXED").map((entry) => entry.thread_id));
-    const concede = conceded.filter((entry) => !fixed.has(entry.id));
-    const concededIds = new Set(concede.map((entry) => entry.id));
-    const threads = decisions.filter((entry) => !concededIds.has(entry.thread_id));
+    const confirmed = Array.isArray(review.comments) ? review.comments : [];
+    const incremental = readState(INCREMENTAL_FILE, undefined);
+    // INFO stays in the verifier's own text and is never listed or posted.
+    const notes = incremental
+        ? []
+        : confirmed.filter((comment) => comment.severity === "MEDIUM" || comment.severity === "LOW");
+    const { comments, waived } = scopeComments(confirmed.filter((comment) => blocking(comment.severity)), incremental, readState(PRECEDENT_FILE, []), dropped, core);
+    const threads = threadDecisions(review, core);
     const openThreads = threads.filter((entry) => entry.status === "OPEN");
     const files = comments.length
         ? await github.paginate(github.rest.pulls.listFiles, {
@@ -929,18 +912,16 @@ async function submit({ github, context, core, }) {
     const inline = inlineComments(comments, parseDiffLines(files));
     // Resolve before posting the verdict so a failed resolution can still
     // downgrade the review instead of leaving an approval with open threads.
-    const resolved = await resolveThreads(github, core, owner, repo, pullNumber, [
-        ...concede,
-        ...threads
-            .filter((entry) => entry.status !== "OPEN")
-            .map((entry) => ({
-            id: entry.thread_id,
-            reply: entry.status === "NOT_APPLICABLE" ? entry.reply ?? undefined : undefined,
-        })),
-    ]);
-    const canApprove = review.event === "APPROVE" &&
-        review.merge_decision === "MERGE" &&
-        inline.comments.length === 0 &&
+    const resolved = await resolveThreads(github, core, owner, repo, pullNumber, threads
+        .filter((entry) => entry.status !== "OPEN")
+        .map((entry) => ({
+        id: entry.thread_id,
+        reply: entry.status === "NOT_APPLICABLE" ? entry.reply ?? undefined : undefined,
+    })));
+    // The verdict follows from what is posted and what stays open, never from
+    // the model's opinion, so a blocked pull request always has a thread to act on.
+    const canApprove = inline.comments.length === 0 &&
+        inline.omitted === 0 &&
         openThreads.length === 0 &&
         resolved.failed === 0;
     const event = canApprove ? "APPROVE" : "REQUEST_CHANGES";
@@ -948,6 +929,21 @@ async function submit({ github, context, core, }) {
     let body = String(review.body ?? "").trim();
     if (!body)
         throw new Error("Codex review body is empty.");
+    if (notes.length > 0) {
+        body += [
+            "",
+            "",
+            `${NOTES_HEADING} (${notes.length})`,
+            "",
+            "MEDIUM and LOW findings. They do not block the merge.",
+            ...notes.flatMap((note) => [
+                "",
+                `**${SEVERITY[note.severity]} ${findingTitle(note.title)}** \`${normalizePath(note.path)}:${note.line}\``,
+                "",
+                (0, helpers_js_1.truncate)(note.body, 1500).replace(LABEL, ""),
+            ]),
+        ].join("\n");
+    }
     if (resolved.failed > 0) {
         body += `\n\nWorkflow note: ${resolved.failed} review thread(s) could not be resolved; see the run log.`;
     }

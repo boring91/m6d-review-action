@@ -27,4 +27,4 @@ When the same defect pattern appears in more than one place (for example several
 
 Prior review bodies in `.codex/pr-context.md` include a "Considered and dropped" list. Do not re-report a candidate that matches a dropped item unless the code it concerns changed in this push in a way that undoes the stated reason. If you do re-report one, say so and explain what changed.
 
-When the runtime target lists a previously reviewed head, this is a re-review. Earlier rounds already covered the code that has not changed since that commit. Concentrate on the diff since the last review and on whether the fixes are correct. Report a problem in unchanged code only when it is `HIGH` or `CRITICAL`; anything less severe there will be deferred, so do not spend effort on it.
+When the runtime target lists a previously reviewed head, this is a re-review. Earlier rounds already covered the code that has not changed since that commit. Concentrate on the diff since the last review and on whether the fixes are correct. Report only `HIGH` and `CRITICAL` problems. A re-review leaves `MEDIUM` and `LOW` findings out, so do not spend effort on them.
